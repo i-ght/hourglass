@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spiral checkerboard</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #050617; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  p { position: fixed; inset: auto 0 45%; text-align: center; font: 18px system-ui, sans-serif; color: #888; }
+</style>
+</head>
+<body>
+<canvas id="canvas" aria-label="A checkerboard with stars behind it twists into a spiral, and on round until it is square again"></canvas>
+<script>
+// A checkerboard, with stars behind it, twists into the grid of Escher's "Print Gallery",
+// then keeps twisting until it is square again.
+// A WebGL port of src/savers/spiral-checkerboard.c. Double-click for full screen.
+'use strict';
+
+// ---- WebGL
+
+const canvas = document.getElementById('canvas');
+const gl = canvas.getContext('webgl2', { antialias: false, alpha: false });
+if (!gl) {
+  document.body.insertAdjacentHTML('beforeend', '<p>This needs WebGL 2.</p>');
+  throw new Error('no WebGL 2');
+}
+
+function link(vertex, fragment) {
+  const program = gl.createProgram();
+  for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+    gl.attachShader(program, shader);
+  }
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+  return { program, at: name => gl.getUniformLocation(program, name) };
+}
+
+// One triangle that covers the screen
+const COVER = `#version 300 es
+  void main() { gl_Position = vec4(gl_VertexID == 1 ? 3 : -1, gl_VertexID == 2 ? 3 : -1, 0, 1); }`;
+
+// How much of a pixel this wide, in squares, is on black squares. Square 0, 0 is black.
+const CHECKER = `
+  float black(vec2 p, vec2 width) {
+    vec2 w = max(width, 1e-4);
+    vec2 i = 2. * (abs(fract((p - .5 * w) * .5) - .5) - abs(fract((p + .5 * w) * .5) - .5)) / w;
+    return .5 + .5 * i.x * i.y;
+  }`;
+
+// ---- The board
+
+const LOOP = 40;       // seconds
+const SQUARE = 90;     // size at the start, in 1080ths of the screen
+const TURNS = 2;       // quarter turns gained per loop; even, or colors swap
+const ZOOMS = 2;       // powers of 4 zoomed per loop; whole number
+const LN4 = Math.log(4), QUARTER = Math.PI / 2;
+
+// Work in log-polar coordinates around the center: p = ln(radius), and v = the angle with
+// the twist undone. The board's own coordinates are
+//     x + iy = exp(u + iv),   u = (1 + c^2) p + h(v),   screen angle = v + c p
+// With c = 0 and h = 0 that's a plain board. With c = ln(4) / (pi/2) and h = c v it's the
+// grid of Escher's "Print Gallery": 4x bigger after each quarter turn. The board is redrawn
+// 4x finer or coarser to suit the space, so it matches itself there and the jump is
+// invisible. On the way, h has to fall back within each quarter; that fold narrows to
+// nothing as the jump nears 4x, and the two sides meet up.
+const BOARD = `#version 300 es
+  precision highp float;
+  uniform vec2 size;
+  uniform float twist, turn, zoom;
+  out vec4 color;
+  const float LN4 = 1.3862943611, QUARTER = 1.5707963268;
+  ${CHECKER}
+  float ramp(float lo, float hi, float x) {
+    float t = clamp((x - lo) / (hi - lo), 0., 1.);
+    return t * t * t * (t * (t * 6. - 15.) + 10.);
+  }
+  // How strongly to draw squares of size 4^rank times the smallest. Adds up to 1.
+  float share(float rank) { return ramp(.4, .6, rank) - ramp(.4, .6, rank - 1.); }
+
+  void main() {
+    vec2 at = gl_FragCoord.xy - size / 2.;
+    at.y = -at.y;
+    float unit = min(size.x, size.y) / 1080., outer = length(size) / 2., radius = max(length(at), .5);
+    float c = twist * LN4 / QUARTER, a = 1. + c * c, p = log(radius / outer);
+    float v = atan(at.y, at.x) - c * p - turn;
+
+    float fold = max(pow(1. - twist, .8), 1e-5), lo = .5 - fold / 2., hi = .5 + fold / 2.;
+    float q = fract(v / QUARTER), k = clamp((q - lo) / fold, 0., 1.);
+    float h = twist * LN4 * (q - ramp(lo, hi, q));
+    float slope = twist * LN4 * (1. - 30. * k * k * (k - 1.) * (k - 1.) / fold) / QUARTER;
+
+    vec2 way = vec2(cos(v), sin(v));
+    float grown = exp(a * p + h - zoom) * outer / (${SQUARE}. * unit);
+    // How fast x and y change per pixel, around and outward
+    vec2 around = slope * way + vec2(-way.y, way.x), outward = a * way - c * around;
+    vec2 width = grown / radius * sqrt(around * around + outward * outward);
+
+    // Squares are even at first, smaller toward the middle when twisted.
+    float flat_ = ${SQUARE}. / 4. * unit, nested = max(.03 * radius, 2.5 * unit);
+    float smallest = flat_ * pow(nested / flat_, twist);
+    float detail = log(smallest * max(width.x, width.y)) / LN4, first = floor(detail) + 1.;
+    float light = 0.;
+    for (int i = 0; i < 2; i++) {
+      float level = first + float(i), scale = exp(-level * LN4);
+      light += share(level - detail) * black(way * grown * scale, width * scale);
+    }
+    color = vec4(vec3(.02, .025, .09) + vec3(.86, .79, .66) * light, 1);
+  }`;
+
+// ---- The stars. They're added on top, but fade out over light squares, so they look behind.
+
+const STARS = 900, SKY_SECONDS = 600; // for the sky to go round, and every twinkle to repeat
+const STAR = `#version 300 es
+  layout(location = 0) in vec4 star;  // distance, angle, size, rate
+  layout(location = 1) in vec4 tint;  // and phase
+  uniform vec2 size;
+  uniform float time;
+  out vec2 at; out vec3 light;
+  void main() {
+    float wave = .5 + .5 * sin(time * star.w + tint.w), glow = .25 + .75 * wave * wave * wave; // mostly dim, with flashes
+    float unit = min(size.x, size.y) / 1080., angle = star.y + time * 6.2831853 / ${SKY_SECONDS}.;
+    at = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2. - 1.;
+    vec2 p = length(size) / 2. * star.x * vec2(cos(angle), -sin(angle)) + at * star.z * unit * (.6 + .4 * glow);
+    light = tint.rgb * glow;
+    gl_Position = vec4(p * 2. / size, 0, 1);
+  }`;
+const SPARKLE = `#version 300 es
+  precision highp float;
+  in vec2 at; in vec3 light;
+  out vec4 color;
+  void main() { // a bright core with four thin spikes
+    vec2 d = abs(at), far = 1. - d;
+    float core = exp(-dot(d, d) * 60.), spikes = exp(-d.y * 40.) * far.x * far.x * far.x + exp(-d.x * 40.) * far.y * far.y * far.y;
+    color = vec4(light * min(core + .7 * spikes, 1.) * smoothstep(0., .15, min(far.x, far.y)), 1);
+  }`;
+
+const sky = new Float32Array(STARS * 8);
+for (let i = 0; i < STARS; i++) {
+  const color = [[1, 1, 1], [.65, .8, 1], [1, .85, .55], [1, .7, .85]][Math.floor(Math.random() * 4)];
+  const laps = Math.round((.6 + 2.4 * Math.random()) * SKY_SECONDS / (2 * Math.PI));
+  sky.set([Math.sqrt(Math.random()), Math.random() * 2 * Math.PI, 9 + 60 * Math.random() ** 6, laps * 2 * Math.PI / SKY_SECONDS,
+           ...color, Math.random() * 2 * Math.PI], i * 8);
+}
+
+let board, stars, nothing, points;
+function setUp() {
+  board = link(COVER, BOARD);
+  stars = link(STAR, SPARKLE);
+  nothing = gl.createVertexArray();
+  points = gl.createVertexArray();
+  gl.bindVertexArray(points);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, sky, gl.STATIC_DRAW);
+  for (let i = 0; i < 2; i++) {
+    gl.enableVertexAttribArray(i);
+    gl.vertexAttribPointer(i, 4, gl.FLOAT, false, 32, i * 16);
+    gl.vertexAttribDivisor(i, 1);
+  }
+  gl.blendFunc(gl.ONE_MINUS_DST_COLOR, gl.ONE);
+}
+setUp();
+
+function ramp(lo, hi, x) {
+  const t = Math.min(Math.max((x - lo) / (hi - lo), 0), 1);
+  return t * t * t * (t * (t * 6 - 15) + 10);
+}
+
+function draw(time) {
+  const w = canvas.width, h = canvas.height, t = time / LOOP % 1;
+  const twist = ramp(.02, .48, t) * (1 - ramp(.52, .98, t));
+  gl.disable(gl.BLEND);
+  gl.bindVertexArray(nothing);
+  gl.useProgram(board.program);
+  gl.uniform2f(board.at('size'), w, h);
+  gl.uniform1f(board.at('twist'), twist);
+  // First the middle winds up; then the outside follows it round.
+  gl.uniform1f(board.at('turn'), t < .5 ? 0 : -TURNS * QUARTER * (1 - twist));
+  gl.uniform1f(board.at('zoom'), ZOOMS * LN4 * ramp(0, 1, t));
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  gl.enable(gl.BLEND);
+  gl.bindVertexArray(points);
+  gl.useProgram(stars.program);
+  gl.uniform2f(stars.at('size'), w, h);
+  gl.uniform1f(stars.at('time'), time % SKY_SECONDS);
+  gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, STARS);
+}
+
+// ---- Time. It stops while the tab is hidden.
+
+function fit() {
+  const scale = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(Math.round(canvas.clientWidth * scale), 1), h = Math.max(Math.round(canvas.clientHeight * scale), 1);
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  gl.viewport(0, 0, w, h);
+}
+
+let time = 0, before = null;
+const still = matchMedia('(prefers-reduced-motion: reduce)'); // then just show one moment
+function frame(now) {
+  if (before !== null) time += Math.min((now - before) / 1000, .1);
+  before = now;
+  fit();
+  draw(still.matches ? LOOP / 2 : time);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+canvas.addEventListener('webglcontextlost', e => e.preventDefault());
+canvas.addEventListener('webglcontextrestored', () => { setUp(); });
+canvas.addEventListener('dblclick', () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else document.documentElement.requestFullscreen();
+});
+</script>
+</body>
+</html>

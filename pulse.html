@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pulse</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #808080; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  p { position: fixed; inset: auto 0 45%; text-align: center; font: 18px system-ui, sans-serif; color: #888; }
+</style>
+</head>
+<body>
+<canvas id="canvas" aria-label="A wave spreads through a black and white checkerboard"></canvas>
+<script>
+// A pulse spreads through a black and white checkerboard.
+// A WebGL port of src/savers/pulse.c. Double-click for full screen.
+'use strict';
+
+// ---- WebGL
+
+const canvas = document.getElementById('canvas');
+const gl = canvas.getContext('webgl2', { antialias: false, alpha: false });
+if (!gl) {
+  document.body.insertAdjacentHTML('beforeend', '<p>This needs WebGL 2.</p>');
+  throw new Error('no WebGL 2');
+}
+
+function link(vertex, fragment) {
+  const program = gl.createProgram();
+  for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+    gl.attachShader(program, shader);
+  }
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+  return { program, at: name => gl.getUniformLocation(program, name) };
+}
+
+// One triangle that covers the screen
+const COVER = `#version 300 es
+  void main() { gl_Position = vec4(gl_VertexID == 1 ? 3 : -1, gl_VertexID == 2 ? 3 : -1, 0, 1); }`;
+
+// How much of a pixel this wide, in squares, is on black squares. Square 0, 0 is black.
+const CHECKER = `
+  float black(vec2 p, vec2 width) {
+    vec2 w = max(width, 1e-4);
+    vec2 i = 2. * (abs(fract((p - .5 * w) * .5) - .5) - abs(fract((p + .5 * w) * .5) - .5)) / w;
+    return .5 + .5 * i.x * i.y;
+  }`;
+
+// ---- The pulse
+
+const ROWS = 20;      // on the screen's shorter side
+const SPEED = 20.0;    // squares per second
+const HEIGHT = 1.75;  // how far it pushes at first, in squares. Over 2, squares fold over.
+const FADING = 5.25;
+const PUSH = .5;     // seconds to burst open
+
+// A point at distance d from the middle moves out by height * s * exp((1 - s * s) / 2),
+// where s is its distance from the pulse. We need the reverse: which point has landed on
+// this pixel? Points never pass each other, so close in on it by halves.
+const BOARD = `#version 300 es
+  precision highp float;
+  uniform vec2 size;
+  uniform float side, middle, height; // a square in pixels; the pulse, in squares
+  out vec4 color;
+  ${CHECKER}
+  float moved(float d) {
+    float s = (d - middle) / 1.5;
+    return d + height * s * exp((1. - s * s) / 2.);
+  }
+  void main() {
+    vec2 p = (gl_FragCoord.xy - size / 2.) / side;
+    float r = length(p), lo = max(r - height, 0.), hi = r + height;
+    for (int i = 0; i < 22; i++) {
+      float d = (lo + hi) / 2.;
+      if (moved(d) < r) lo = d; else hi = d;
+    }
+    float d = (lo + hi) / 2., s = (d - middle) / 1.5;
+    vec2 out_ = p / max(r, 1e-5);
+    // How much of the board a pixel covers, outward and around
+    float across = 1. / (side * max(1. + height / 1.5 * (1. - s * s) * exp((1. - s * s) / 2.), .02));
+    float around = d / max(r, 1e-5) / side;
+    vec2 width = sqrt(out_ * out_ * across * across + out_.yx * out_.yx * around * around);
+    color = vec4(vec3(1. - black(out_ * d + .5, width)), 1);
+  }`;
+
+let board;
+function setUp() { board = link(COVER, BOARD); }
+setUp();
+
+function draw(time) {
+  const w = canvas.width, h = canvas.height, side = Math.min(w, h) / ROWS;
+  const reach = Math.hypot(w, h) / 2 / side + 5.5; // until it has left the corners
+  const t = time % (PUSH + reach / SPEED), push = Math.min(t / PUSH, 1), since = Math.max(t - PUSH, 0);
+  gl.useProgram(board.program);
+  gl.uniform2f(board.at('size'), w, h);
+  gl.uniform1f(board.at('side'), side);
+  gl.uniform1f(board.at('middle'), SPEED * since);
+  gl.uniform1f(board.at('height'), HEIGHT * push * push * (3 - 2 * push) / Math.sqrt(1 + FADING * since));
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+// ---- Time. It stops while the tab is hidden.
+
+function fit() {
+  const scale = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(Math.round(canvas.clientWidth * scale), 1), h = Math.max(Math.round(canvas.clientHeight * scale), 1);
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  gl.viewport(0, 0, w, h);
+}
+
+let time = 0, before = null;
+const still = matchMedia('(prefers-reduced-motion: reduce)'); // then just show one moment
+function frame(now) {
+  if (before !== null) time += Math.min((now - before) / 1000, .1);
+  before = now;
+  fit();
+  draw(still.matches ? 3 : time);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+canvas.addEventListener('webglcontextlost', e => e.preventDefault());
+canvas.addEventListener('webglcontextrestored', () => { setUp(); });
+canvas.addEventListener('dblclick', () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else document.documentElement.requestFullscreen();
+});
+</script>
+</body>
+</html>

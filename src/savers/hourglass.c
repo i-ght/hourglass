@@ -6,6 +6,10 @@
 // that reaches the tube leaves the grid, heats up, and falls freely until it lands, when it
 // joins the grid again and cools. When it has all run out, we turn the glass over.
 //
+// Where the sand lands, its weight dents the top of the pile every so often, and the dent
+// runs off down both slopes as a ripple. That's a wave laid over the grid: it moves grains
+// only as we draw them.
+//
 // Grid distances are in cells, y down. Others are in halves of the glass's height.
 #include "hourglass.h"
 
@@ -46,6 +50,9 @@ typedef struct {
     float due;      // grains owed to the tube
     float landing;  // where they land, smoothed
     float flow;     // 0 to 1, smoothed
+    float sinks[W], sink_speeds[W]; // how far each column of the pile is pushed down
+    float pressing; // seconds left of making a dent
+    int load;       // grains to land before the next dent
     int upset;      // whether this turn has tipped the sand yet
     SDL_Vertex *vertices;
     int *indices;
@@ -163,6 +170,36 @@ static void land(State *const s, const Grain *const g, int x, int y) {
     s->tones[y][x] = g->tone;
     s->heats[y][x] = g->heat;
     s->landing = mix(s->landing, (float)y, 0.02f);
+    s->load--;
+}
+
+// Dents the pile under what has landed, and lets the ripples run.
+static void ripple(State *const s, const float dt) {
+    enum { STEPS = 4, GRAINS_PER_DENT = 270 };
+    static const float SPEED = 115, FADING = 0.9f; // cells a second, and how fast it dies away
+    static const float DEPTH = 24, PRESS_SECONDS = 0.1f;
+    if (s->load <= 0) {
+        s->load = GRAINS_PER_DENT * 3 / 4 + SDL_rand_r(&s->seed, GRAINS_PER_DENT / 2);
+        s->pressing = PRESS_SECONDS;
+    }
+    const float step = dt / STEPS, kept = SDL_expf(-FADING * step);
+    for (int k = 0; k < STEPS; k++) {
+        const float press = DEPTH * SDL_min(s->pressing, step) / PRESS_SECONDS;
+        s->pressing = SDL_max(s->pressing - step, 0);
+        for (int x = 1; x < W - 1; x++) {
+            // A round hollow, and the rim that it pushes up
+            const float d = SDL_fabsf(x + 0.5f - W / 2.0f), hollow = d / 10, rim = (d - 20) / 7;
+            s->sinks[x] += press * (SDL_expf(-hollow * hollow) - 0.4f * SDL_expf(-rim * rim));
+        }
+        for (int x = 1; x < W - 1; x++)
+            s->sink_speeds[x] += SPEED * SPEED * step * (s->sinks[x - 1] - 2 * s->sinks[x] + s->sinks[x + 1]);
+        for (int x = 1; x < W - 1; x++) {
+            // The glass soaks it up.
+            const float edge = SDL_expf(-12 * step * smooth(105, 135, SDL_fabsf(x - W / 2.0f)));
+            s->sink_speeds[x] *= kept * edge;
+            s->sinks[x] = (s->sinks[x] + s->sink_speeds[x] * step) * kept * edge;
+        }
+    }
 }
 
 static void fall(State *const s, const float dt) {
@@ -243,6 +280,7 @@ static void advance(State *const s, const float dt) {
     for (; s->steps >= 1; s->steps--) settle(s, reach);
     if (s->phase == PHASE_RUN && s->since > 0.5f) feed_tube(s, dt);
     fall(s, dt);
+    ripple(s, dt);
 
     const float cooled = SDL_expf(-COOLING * dt);
     for (int y = H / 2; y < H; y++)
@@ -327,29 +365,56 @@ static SDL_FColor get_glow(const float heat) {
     return (SDL_FColor){mix(a.r, b.r, t - i), mix(a.g, b.g, t - i), mix(a.b, b.b, t - i), 1};
 }
 
+// The top of the pile in a column, not counting loose grains
+static int find_top(const State *const s, const int x) {
+    int y = H / 2;
+    while (y < H - 3 && !(s->cells[y][x] == CELL_SAND && s->cells[y + 1][x] == CELL_SAND && s->cells[y + 2][x] == CELL_SAND)) y++;
+    return y;
+}
+
+// How far the top is pushed down: thin sand has less to give.
+static float get_sink(const State *const s, const int x, const int top) {
+    return s->sinks[x] * SDL_clamp((H - 3 - top) / 50.0f, 0, 1);
+}
+
 static void draw_sand(State *const s, SDL_Renderer *const renderer, const View *const v, const double time) {
     const float flicker = 0.9f + 0.1f * SDL_sinf(cycle(time * 1.7)) * SDL_sinf(cycle(time * 2.9));
     const int moment = (int)(time * 5); // glints change five times a second
+    int tops[W];
+    float sinks[W];
+    for (int x = 0; x < W; x++) {
+        tops[x] = find_top(s, x);
+        sinks[x] = get_sink(s, x, tops[x]);
+    }
     for (int y = 0; y < H; y++)
         for (int x = 0; x < W; x++) {
-            if (s->cells[y][x] != CELL_SAND) {
-                s->pixels[y][x] = 0;
-                continue;
-            }
+            s->pixels[y][x] = 0;
+            if (s->cells[y][x] == CELL_GLASS) continue;
+            // The grain that a ripple has brought here. It's felt less, deeper down.
+            const float from = y < H / 2 ? y : y - sinks[x] * SDL_expf(-SDL_max(y - tops[x], 0) / 45.0f);
+            const int row = (int)SDL_ceilf(from);
+            const Cell cell = row < H ? s->cells[row][x] : CELL_GLASS;
+            const int grain = cell == CELL_GLASS ? y : row; // the floor doesn't move
+            if (s->cells[grain][x] != CELL_SAND) continue;
+            const int bare = s->cells[grain - 1][x] == CELL_EMPTY;
+            const float cover = bare && grain == row ? 1 - (row - from) : 1; // of this cell
+
             // Black grains, a few of which catch the light, as do those on top
-            const Uint8 tone = s->tones[y][x];
+            const Uint8 tone = s->tones[grain][x];
             float light = 0.018f + 0.05f * tone / 255;
-            if (tone > 250 && ((x * 7 + y * 13 + tone + moment) % 5) == 0) light += 0.34f;
-            if (y > 0 && s->cells[y - 1][x] == CELL_EMPTY) light += 0.09f;
+            if (tone > 250 && ((x * 7 + grain * 13 + tone + moment) % 5) == 0) light += 0.34f;
+            if (bare) light += 0.09f;
+            // A ripple's crest catches it too.
+            if (y >= H / 2) light += 0.035f * SDL_clamp(-sinks[x], 0, 4) * SDL_expf(-SDL_max(from - tops[x], 0) / 5);
 
             // Lit from the tube, and from where they land
             const float dx = x - W / 2.0f, up = y - MOUTH, down = y - s->landing;
             const float at_mouth = s->flow * SDL_expf(-(dx * dx + up * up * 0.6f) / 340), at_pile = s->flow * SDL_expf(-(dx * dx * 0.35f + down * down) / 1100);
-            const float heat = y < H / 2 ? 0.72f * at_mouth * (0.75f + 0.25f * tone / 255) : s->heats[y][x];
+            const float heat = y < H / 2 ? 0.72f * at_mouth * (0.75f + 0.25f * tone / 255) : s->heats[grain][x];
             const SDL_FColor g = get_glow(heat);
             const float warm = flicker * (0.10f * at_pile + 0.05f * at_mouth) * (0.4f + 0.6f * tone / 255);
             const float r = SDL_min(light + g.r + warm, 1), gr = SDL_min(light + g.g + 0.36f * warm, 1), b = SDL_min(light * 1.12f + g.b + 0.06f * warm, 1);
-            const Uint8 bytes[4] = {(Uint8)(r * 255), (Uint8)(gr * 255), (Uint8)(b * 255), 255};
+            const Uint8 bytes[4] = {(Uint8)(r * 255), (Uint8)(gr * 255), (Uint8)(b * 255), (Uint8)(cover * 255)};
             SDL_memcpy(&s->pixels[y][x], bytes, sizeof bytes);
         }
     SDL_UpdateTexture(s->sand, NULL, s->pixels, W * sizeof s->pixels[0][0]);
@@ -363,10 +428,13 @@ static void draw_sand(State *const s, SDL_Renderer *const renderer, const View *
 // What's falling, and the light it gives
 static void add_lava(State *const s, const View *const v, const double time) {
     const float cell = v->size * 2 / H, flicker = 0.88f + 0.12f * SDL_sinf(cycle(time * 2.3)) * SDL_sinf(cycle(time * 3.7));
+    const float middle_sink = get_sink(s, W / 2, find_top(s, W / 2));
     for (int i = 0; i < s->falling_count; i++) {
         const Grain *const g = &s->falling[i];
         const SDL_FColor c = get_glow(g->heat), none = {c.r, c.g, c.b, 0};
-        const SDL_FPoint p = place_cell(v, g->x, g->y), q = place_cell(v, g->x - g->speed_x * 0.014f, g->y - g->speed_y * 0.014f);
+        // Those about to land follow the top of the pile down.
+        const float y = g->y + middle_sink * smooth(60, 0, s->landing - g->y);
+        const SDL_FPoint p = place_cell(v, g->x, y), q = place_cell(v, g->x - g->speed_x * 0.014f, y - g->speed_y * 0.014f);
         add_line(s, q, p, 1.1f * cell, none, (SDL_FColor){c.r, c.g, c.b, 0.85f});
         if (i % 4 == 0) add_glow(s, p, 12 * cell * (0.4f + g->heat), (SDL_FColor){c.r, c.g, c.b, 0.13f * flicker});
     }

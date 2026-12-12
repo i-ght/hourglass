@@ -36,6 +36,7 @@ players and other apps that keep the screen awake hold it off. It doesn't lock t
 | `hello` | Hello, world! |
 | `hourglass` | Black sand glows like lava as it falls |
 | `orrery` | Sunlit planets fall out of line and back in |
+| `ouroboros` | Half light, half dark, a snake swallows its tail and lets it out |
 | `polestar` | Straight up from the North Pole, as the north star changes |
 | `pulse` | A wave spreads through a checkerboard |
 | `spiral-checkerboard` | A starry checkerboard twists into Escher's Print Gallery and back |
@@ -43,8 +44,8 @@ players and other apps that keep the screen awake hold it off. It doesn't lock t
 | `vortex` | Cool and quiet in, hot and noisy out, and round again |
 | `whirlpool` | A whirlpool opens in a forest pool, and the trees pour in |
 
-Three also run in a browser: open `codex.html` (the dragon curve), `pulse.html` or
-`spiral-checkerboard.html`, and double-click for full screen.
+Four also run in a browser: open `codex.html` (the dragon curve), `ouroboros.html`, `pulse.html`
+or `spiral-checkerboard.html`, and double-click for full screen.
 
 ## Add a saver
 

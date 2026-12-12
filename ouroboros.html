@@ -1,0 +1,598 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ouroboros</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #14110f; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  p { position: fixed; inset: auto 0 45%; text-align: center; font: 18px system-ui, sans-serif; color: #888; }
+</style>
+</head>
+<body>
+<canvas id="canvas" aria-label="Half light, half dark, a snake swallows its tail and lets it out"></canvas>
+<script>
+// The snake that eats its own tail, half light and half dark, after the drawing in the
+// Chrysopoea of Cleopatra. The words inside it say "the all is one".
+// A WebGL port of src/savers/ouroboros.c. Double-click for full screen.
+//
+// The light half is the only lamp. The snake swallows some of itself, which tightens the ring
+// and puts out some of the light, then lets it out again. The dark half is wound from bands,
+// as in Escher's "Spirals", so what has been swallowed shows inside.
+//
+// A place on the snake is how far back it is from the snout, and either how far out from its
+// spine or how far round it. Round is 0 toward us, and a quarter turn at the ring's outside.
+// Distances are in halves of the ring's height.
+'use strict';
+
+const LAP = 40, SWALLOW = 17, TWIST = 60, DRIFT = 311; // seconds
+const LEAST = .45, MOST = 1.5; // swallowed
+const LENGTH = 5.3, JAW = .3;  // of the snake; where the mouth ends
+const WINDING = 6.6, STRANDS = 3; // of the dark half's bands: radians for each unit back
+const ACROSS = 9; // scales in a row
+const LAMPS = 30;
+
+const { PI, abs, cos, exp, floor, hypot, max, min, pow, sin, sqrt } = Math;
+const clamp = (x, lo, hi) => min(max(x, lo), hi);
+const mix = (a, b, t) => a + (b - a) * t;
+const smooth = (from, to, x) => { const t = clamp((x - from) / (to - from), 0, 1); return t * t * (3 - 2 * t); };
+const bell = x => exp(-x * x);
+const cycle = turns => turns % 1 * 2 * PI;
+
+// 0 to 1, always the same for the same numbers
+function scatter(a, b) {
+  const wrap = n => BigInt.asUintN(64, n);
+  let n = wrap(BigInt(a) * 0x9E3779B97F4A7C15n + BigInt(b) * 0xC2B2AE3D27D4EB4Fn);
+  n = wrap((n ^ n >> 31n) * 0xD6E8FEB86659FD93n);
+  return Number((n ^ n >> 32n) & 0xFFFFFFn) / 0x1000000;
+}
+
+// ---- WebGL
+
+const canvas = document.getElementById('canvas');
+const gl = canvas.getContext('webgl2', { antialias: false, alpha: false });
+if (!gl) {
+  document.body.insertAdjacentHTML('beforeend', '<p>This needs WebGL 2.</p>');
+  throw new Error('no WebGL 2');
+}
+
+function link(vertex, fragment) {
+  const program = gl.createProgram();
+  for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+    gl.attachShader(program, shader);
+  }
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+  return { program, at: name => gl.getUniformLocation(program, name) };
+}
+
+// The page: vellum, lit by the snake
+const COVER = `#version 300 es
+  void main() { gl_Position = vec4(gl_VertexID == 1 ? 3 : -1, gl_VertexID == 2 ? 3 : -1, 0, 1); }`;
+const PAGE = `#version 300 es
+  precision highp float;
+  uniform vec2 size;
+  uniform vec3 view;         // the ring's middle, and its size
+  uniform vec3 lamps[${LAMPS}]; // place and power
+  uniform sampler2D vellum;
+  out vec4 color;
+  void main() {
+    vec2 p = (vec2(gl_FragCoord.x, size.y - gl_FragCoord.y) - view.xy) / view.z;
+    float light = 0.;
+    for (int i = 0; i < ${LAMPS}; i++) {
+      vec2 d = lamps[i].xy - p;
+      light += lamps[i].z / (dot(d, d) + .07);
+    }
+    float b = 1. - exp(-1.05 * .22 * light);
+    // A little noise hides the steps between dark shades.
+    float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(.06711056, .00583715)))) - .5;
+    vec3 grain = texture(vellum, p / 1.6).r * vec3(1, .99, .96);
+    color = vec4((vec3(.055, .048, .052) + vec3(.86, .66, .40) * b) * grain + noise / 255., 1);
+  }`;
+
+// Everything else is made of quads, each painted with one of these.
+const LINE = 0, GLOW = 1, SHADE = 2, SOLID = 3, DISC = 4, SCALE = 5, HIDE = 6, FAR_HIDE = 7;
+const FLOATS = 9; // per vertex: place, place in the ink, color, ink
+const MOST_QUADS = 60000;
+
+const QUADS = `#version 300 es
+  layout(location = 0) in vec4 place;
+  layout(location = 1) in vec4 color;
+  layout(location = 2) in float kind;
+  uniform vec2 size;
+  out vec4 tint; out vec2 at; flat out int ink;
+  void main() {
+    gl_Position = vec4(place.xy / size * vec2(2, -2) + vec2(-1, 1), 0, 1);
+    at = place.zw; tint = color; ink = int(kind);
+  }`;
+const INK = `#version 300 es
+  precision highp float;
+  in vec4 tint; in vec2 at; flat in int ink;
+  out vec4 color;
+  // A scale: round at the back, with a dark rim and a ridge down the middle. Far is 1 at its edge.
+  float scale(vec2 p, out float far) {
+    float w = max(p.y + .2, 0.) / 1.2;
+    far = length(vec2(p.x, w));
+    return mix(.36, 1., 1. - smoothstep(.74, .98, far)) * mix(.74, 1., smoothstep(-1., .3, p.y)) * (.88 + .12 * exp(-p.x * p.x * 25.));
+  }
+  // Rows of them, each overlapping the one behind. A scale is 1 wide and a row is 1 long.
+  float hide(vec2 p, float sharp) {
+    float b = .3, row = floor(p.y);
+    for (int j = 0; j < 2; j++, row--) {
+      float x = p.x - (mod(row, 2.) > .5 ? 0. : .5), near = round(x), far;
+      for (float k = -1.; k < 2.; k++) {
+        float shade = scale(vec2((x - near - k) / .56, (p.y - row) * 2. / 1.75 - 1.), far);
+        b = mix(b, shade, clamp((1. - far) * sharp, 0., 1.));
+      }
+    }
+    return b;
+  }
+  void main() {
+    float r = length(at), a = 1., far;
+    vec2 wide = fwidth(at);
+    float sharp = clamp(1. / max(max(wide.x, wide.y), 1e-4), 2., 40.);
+    vec3 c = tint.rgb;
+    if (ink == ${LINE}) a = clamp((1. - abs(at.x)) * 3., 0., 1.);
+    else if (ink == ${GLOW} || ink == ${SHADE}) a = exp(-r * r * 4.) * clamp((1. - r) * 3., 0., 1.);
+    else if (ink == ${DISC}) a = clamp((1. - r) * sharp, 0., 1.);
+    else if (ink == ${SCALE}) { c *= scale(at, far); a = clamp((1. - far) * sharp, 0., 1.); }
+    if (ink >= ${HIDE}) { // here alpha is how much the scales show
+      c = min(mix(c, c * (ink == ${HIDE} ? 1.9 : 1.4) * hide(at, sharp * .5), tint.a), 1.);
+    } else a *= tint.a;
+    color = vec4(c * a, ink == ${GLOW} ? 0. : a); // glow adds light; the rest covers what's behind
+  }`;
+
+const data = new Float32Array(MOST_QUADS * 4 * FLOATS);
+let used = 0; // floats
+
+// Paper, from six sizes of smooth noise that tiles
+function makeVellum() {
+  const SIZE = 512, pixels = new Float32Array(SIZE * SIZE).fill(.8);
+  for (let k = 0, cells = 4; cells <= 256; cells *= 2, k++) {
+    const lattice = Float32Array.from({ length: cells * cells }, (_, i) => scatter(i, k)), strength = k < 3 ? .13 : .075;
+    for (let y = 0; y < SIZE; y++)
+      for (let x = 0; x < SIZE; x++) {
+        const u = x * cells / SIZE, w = y * cells / SIZE, i = floor(u), j = floor(w), right = (i + 1) % cells, below = (j + 1) % cells * cells;
+        const s = smooth(0, 1, u - i), top = mix(lattice[i + j * cells], lattice[right + j * cells], s), bottom = mix(lattice[i + below], lattice[right + below], s);
+        pixels[x + y * SIZE] += (mix(top, bottom, smooth(0, 1, w - j)) - .5) * strength;
+      }
+  }
+  return { size: SIZE, bytes: Uint8Array.from(pixels, b => clamp(b, 0, 1) * 255 + .5) };
+}
+const vellum = makeVellum();
+
+let page, quads;
+function setUp() {
+  page = link(COVER, PAGE);
+  quads = link(QUADS, INK);
+
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, vellum.size, vellum.size, 0, gl.RED, gl.UNSIGNED_BYTE, vellum.bytes);
+  gl.generateMipmap(gl.TEXTURE_2D); // which also sets it to repeat smoothly, by default
+
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, data.byteLength, gl.STREAM_DRAW);
+  [[0, 4, 0], [1, 4, 16], [2, 1, 32]].forEach(([where, count, offset]) => {
+    gl.enableVertexAttribArray(where);
+    gl.vertexAttribPointer(where, count, gl.FLOAT, false, FLOATS * 4, offset);
+  });
+  const corner = [0, 1, 2, 2, 1, 3];
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, Uint32Array.from({ length: MOST_QUADS * 6 }, (_, i) => floor(i / 6) * 4 + corner[i % 6]), gl.STATIC_DRAW);
+  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+}
+setUp();
+
+// ---- The snake's shape
+
+// Half its width, that far back
+const GIRTHS = [[0, .13], [.34, .152], [.62, .132], [1.1, .15], [1.8, .156], [2.5, .146], [3.1, .116], [3.7, .082], [4.3, .054], [4.85, .032], [5.3, .008]];
+function getGirth(back) {
+  const last = GIRTHS.length - 1;
+  if (back <= 0) return GIRTHS[0][1];
+  if (back >= LENGTH) return GIRTHS[last][1];
+  let i = 0;
+  while (back > GIRTHS[i + 1][0]) i++;
+  const a = GIRTHS[i], b = GIRTHS[i + 1], before = GIRTHS[max(i - 1, 0)], after = GIRTHS[min(i + 2, last)];
+  const wide = b[0] - a[0], t = (back - a[0]) / wide, t2 = t * t, t3 = t2 * t;
+  const leave = (b[1] - before[1]) / (b[0] - before[0]) * wide, arrive = (after[1] - a[1]) / (after[0] - a[0]) * wide;
+  return (2 * t3 - 3 * t2 + 1) * a[1] + (t3 - 2 * t2 + t) * leave + (3 * t2 - 2 * t3) * b[1] + (t3 - t2) * arrive;
+}
+
+// How far back each row of scales is. They're as long as they're wide, so they crowd together
+// toward the tail.
+const rows = [];
+for (let back = JAW; back < LENGTH; back += max(getGirth(back) * .27, .006)) rows.push(back);
+const scaleShades = rows.map((_, i) => Array.from({ length: ACROSS + 1 }, (_, j) =>
+  mix(.90, 1.12, scatter(i, j + 100)) * (scatter(i, j + 200) < .06 ? .14 : 1))); // the drawing's light half has dark spots
+const spineSizes = rows.map((_, i) => mix(.75, 1.15, scatter(i, 7)));
+
+// 0 to 1 and back: down in three gulps, and out in one long breath
+function getSwallowed(beat) {
+  const GULPS = 3, DOWN = .46, HOLD = .53, OUT = .95;
+  if (beat >= DOWN) return { swallowed: 1 - smooth(HOLD, OUT, beat), open: .45 * smooth(HOLD, HOLD + .1, beat) * (1 - smooth(OUT - .1, OUT, beat)) };
+  const gulp = beat / DOWN * GULPS, part = gulp % 1;
+  return { swallowed: (floor(gulp) + smooth(.15, .95, part)) / GULPS, open: smooth(0, .35, part) * (1 - smooth(.6, .95, part)) };
+}
+
+let v; // this moment's view
+function look(time, w, h) {
+  const size = min(h * .425, w * .5), { swallowed, open } = getSwallowed(time / SWALLOW % 1);
+  v = {
+    time, size, swallowed, open,
+    unit: size / 459, // 1 pixel at 1080p
+    x: w / 2 + min(.12 * w, max(w / 2 - size, 0)) * sin(cycle(time / DRIFT)), // it drifts, to spare the screen
+    y: h / 2,
+    head: 1 - (time / LAP + .44) % 1, // how far round the ring the snout is, clockwise. It starts as drawn.
+    ring: LENGTH - mix(LEAST, MOST, swallowed), // its length. The rest of the snake is inside itself.
+    collar: 2.35 + .2 * swallowed, // where dark gives way to light
+    twist: cycle(time / TWIST) - 2.4 * swallowed, // how far round the bands have screwed
+  };
+}
+
+// The ring: the drawing's oval, swaying a little. The whole snake keeps to it, so its mouth
+// and tail always meet.
+const FINE = 2048, TRACK = 1024;
+const fineX = new Float64Array(FINE + 1), fineY = new Float64Array(FINE + 1), lengths = new Float64Array(FINE + 1);
+const trackX = new Float64Array(TRACK + 1), trackY = new Float64Array(TRACK + 1), outX = new Float64Array(TRACK + 1), outY = new Float64Array(TRACK + 1);
+function layTrack() {
+  for (let i = 0; i <= FINE; i++) {
+    const a = 2 * PI * (i % FINE) / FINE, sway = 1 + .020 * sin(3 * a + cycle(v.time / 11)) + .013 * sin(5 * a - cycle(v.time / 7));
+    fineX[i] = .62 * sway * cos(a);
+    fineY[i] = .82 * sway * sin(a);
+    if (i) lengths[i] = lengths[i - 1] + hypot(fineX[i] - fineX[i - 1], fineY[i] - fineY[i - 1]);
+  }
+  const scale = v.ring / lengths[FINE];
+  for (let i = 0, k = 0; i <= TRACK; i++) {
+    const along = lengths[FINE] * i / TRACK;
+    while (k < FINE - 1 && lengths[k + 1] < along) k++;
+    const t = (along - lengths[k]) / (lengths[k + 1] - lengths[k]);
+    trackX[i] = scale * mix(fineX[k], fineX[k + 1], t);
+    trackY[i] = scale * mix(fineY[k], fineY[k + 1], t);
+  }
+  for (let i = 0; i <= TRACK; i++) {
+    const a = (i + TRACK - 1) % TRACK, b = (i + 1) % TRACK, dx = trackX[b] - trackX[a], dy = trackY[b] - trackY[a], d = hypot(dx, dy);
+    outX[i] = dy / d;
+    outY[i] = -dx / d;
+  }
+}
+
+// A place on the ring, and which way is out
+function getSpot(back) {
+  const turns = v.head + back / v.ring, x = (turns - floor(turns)) * TRACK, i = min(floor(x), TRACK - 1), t = x - i;
+  return { x: mix(trackX[i], trackX[i + 1], t), y: mix(trackY[i], trackY[i + 1], t), outX: mix(outX[i], outX[i + 1], t), outY: mix(outY[i], outY[i + 1], t) };
+}
+const show = (x, y) => [v.x + x * v.size, v.y + y * v.size];
+const showOut = (spot, out) => show(spot.x + spot.outX * out, spot.y + spot.outY * out);
+
+// ---- Light
+
+const lamps = new Float32Array(LAMPS * 3);
+function placeLamps() {
+  const glow = mix(1.5, .5, v.swallowed) * (v.ring - v.collar) / 2.3; // what it swallows, it can't shine with
+  for (let i = 0; i < LAMPS; i++) {
+    const back = mix(v.collar - .2, v.ring, (i + .5) / LAMPS), spot = getSpot(back);
+    lamps.set([spot.x, spot.y, getGirth(back) * smooth(v.collar - .3, v.collar + .5, back) * glow], i * 3);
+  }
+}
+
+function getLightSkin(back, round) {
+  const t = smooth(.1, .95, cos(round));
+  // It dims to embers, but keeps its heat where it's swallowed, past the dark of the throat.
+  const inside = back - v.ring, ember = v.swallowed * (1 - smooth(JAW, JAW + .3, inside));
+  const b = 1.03 * mix(1, .06, smooth(.10, JAW, inside) * (1 - smooth(JAW + .05, JAW + .25, inside)));
+  return [mix(.80, 1, t) * b * mix(1, .90, ember), mix(.36, .93, t) * b * mix(1, .52, ember), mix(.07, .70, t) * b * mix(1, .28, ember), 1];
+}
+
+// Black, but for the light that catches it
+function getDarkSkin(spot, girth, round, alpha) {
+  const outward = sin(round), x = spot.x + spot.outX * outward * girth, y = spot.y + spot.outY * outward * girth;
+  let light = 0, toward = 0;
+  for (let i = 0; i < LAMPS * 3; i += 3) {
+    const dx = lamps[i] - x, dy = lamps[i + 1] - y, d2 = dx * dx + dy * dy, b = lamps[i + 2] / (d2 + .07);
+    light += b;
+    toward += (dx * spot.outX + dy * spot.outY) * b / sqrt(d2 + 1e-4);
+  }
+  const side = max(toward / (light + 1e-6) * outward, 0), sheen = light * .22 * (.035 * cos(round) + .34 * side * side);
+  return [.012 + sheen, .012 + .74 * sheen, .018 + .46 * sheen, alpha];
+}
+
+// ---- Painting
+
+function addVertex(p, u, w, c, ink) {
+  data[used] = p[0]; data[used + 1] = p[1]; data[used + 2] = u; data[used + 3] = w;
+  data[used + 4] = c[0]; data[used + 5] = c[1]; data[used + 6] = c[2]; data[used + 7] = c[3];
+  data[used + 8] = ink;
+  used += FLOATS;
+}
+const isFull = () => used + 4 * FLOATS > data.length;
+
+// Corners go left to right, then down.
+function addQuad(a, b, c, d, color, ink) {
+  if (isFull()) return;
+  addVertex(a, -1, -1, color, ink);
+  addVertex(b, 1, -1, color, ink);
+  addVertex(c, -1, 1, color, ink);
+  addVertex(d, 1, 1, color, ink);
+}
+
+const addStamp = ([x, y], radius, color, ink) =>
+  addQuad([x - radius, y - radius], [x + radius, y - radius], [x - radius, y + radius], [x + radius, y + radius], color, ink);
+
+function addLine(a, b, width, color) {
+  const dx = b[0] - a[0], dy = b[1] - a[1], length = hypot(dx, dy);
+  if (length < 1e-3) return;
+  const side = (width / 2 + .6) / length, x = dy * side, y = dx * side;
+  addQuad([a[0] + x, a[1] - y], [a[0] - x, a[1] + y], [b[0] + x, b[1] - y], [b[0] - x, b[1] + y], color, LINE);
+}
+
+// Joins two rows of points. Each is { p, c }, and may have its place in the ink, u and w.
+function addStrip(old, now, ink) {
+  for (let k = 0; k + 1 < now.length && !isFull(); k++)
+    for (const q of [old[k], old[k + 1], now[k], now[k + 1]]) addVertex(q.p, q.u || 0, q.w || 0, q.c, ink);
+}
+
+// "The all is one", traced from the drawing, in its pixels
+const STROKES = [
+  [443, 364, 451, 379], [414, 379, 417, 381, 419, 380], [393, 425, 383, 428, 375, 436, 370, 450],
+  [370, 450, 363, 452, 355, 464, 355, 474, 361, 481, 376, 488, 387, 487, 390, 483, 389, 465],
+  [370, 450, 380, 453], [380, 453, 382, 462, 389, 465], [380, 453, 390, 454], [390, 454, 389, 465],
+  [390, 454, 413, 456, 427, 456, 431, 454, 445, 455, 449, 460, 450, 489],
+  [481, 459, 475, 464, 470, 483, 467, 489, 464, 490], [450, 489, 448, 491, 446, 502, 446, 515, 448, 517],
+  [450, 489, 464, 490], [464, 490, 461, 502, 457, 509, 448, 517], [368, 546, 375, 557], [566, 551, 559, 552],
+  [296, 581, 303, 582], [336, 601, 333, 599, 319, 599, 310, 602], [336, 601, 333, 621, 333, 627, 336, 629],
+  [336, 601, 363, 601, 375, 603],
+  [375, 603, 373, 614, 376, 625, 382, 629, 391, 629, 394, 626, 396, 617, 394, 603, 389, 599, 375, 603],
+  [459, 603, 475, 603], [459, 603, 454, 601, 439, 601, 434, 605], [459, 603, 456, 609, 455, 621, 457, 630],
+  [475, 603, 474, 628], [475, 603, 491, 602, 498, 604], [498, 604, 498, 626, 493, 630, 474, 628],
+  [498, 604, 513, 603, 524, 605], [524, 605, 523, 623, 527, 627, 546, 628, 556, 624],
+  [524, 605, 538, 603, 554, 608, 556, 624], [596, 605, 596, 630],
+  [626, 605, 621, 614, 620, 627, 617, 630, 610, 632, 596, 630], [556, 624, 573, 631, 594, 630],
+  [474, 628, 457, 630], [457, 630, 456, 637], [594, 630, 593, 643, 590, 648, 589, 656, 591, 664],
+  [594, 630, 596, 630],
+];
+function addWords() {
+  const scale = v.ring / 2600, wide = 11 * scale * v.size, ink = [.045, .028, .022, .93]; // they shrink from the snake
+  for (const stroke of STROKES) {
+    let old = null;
+    for (let i = 0; i < stroke.length; i += 2) {
+      const p = show((stroke[i] - 467) * scale, (stroke[i + 1] - 520) * scale);
+      addStamp(p, .87 * (wide / 2 + .6), ink, DISC); // so that strokes join
+      if (old) addLine(old, p, wide, ink);
+      old = p;
+    }
+  }
+}
+
+const OUTLINE = [.05, .025, .015, 1];
+
+// The light half, from the tail up
+function addBody(first, last) {
+  const STEPS = 200, SIDES = 12;
+  let old = null;
+  for (let i = 0; i <= STEPS; i++) {
+    const back = mix(last, first, i / STEPS), spot = getSpot(back), girth = getGirth(back), now = [];
+    for (let k = 0; k <= SIDES; k++) {
+      const round = (k / SIDES - .5) * PI, c = getLightSkin(back, round);
+      now.push({ p: showOut(spot, sin(round) * girth), c: [c[0] * .45, c[1] * .40, c[2] * .36, 1] }); // the shade between scales
+    }
+    if (old) {
+      addStrip(old, now, SOLID);
+      for (const k of [0, SIDES]) addLine(old[k].p, now[k].p, 4.2 * v.unit * smooth(0, .03, girth), OUTLINE);
+    }
+    old = now;
+  }
+}
+
+function addScales(first, last) {
+  for (let i = rows.length - 2; i >= 0; i--) { // from the tail up, as each overlaps the one behind it
+    const start = rows[i], end = min(start + 1.75 * (rows[i + 1] - start), LENGTH);
+    if (start < first || start >= last) continue;
+    const front = getSpot(start), rear = getSpot(end), frontGirth = getGirth(start), rearGirth = getGirth(end), odd = i & 1;
+    for (let j = 0; j < ACROSS + odd; j++) {
+      const middle = (j + (odd ? 0 : .5)) / ACROSS - .5, half = .56 / ACROSS;
+      const left = sin(clamp(middle - half, -.5, .5) * PI), right = sin(clamp(middle + half, -.5, .5) * PI);
+      const b = scaleShades[i][j], c = getLightSkin(start, middle * PI);
+      addQuad(showOut(front, left * frontGirth), showOut(front, right * frontGirth), showOut(rear, left * rearGirth), showOut(rear, right * rearGirth),
+        [min(c[0] * b, 1), min(c[1] * b, 1), min(c[2] * b, 1), 1], SCALE);
+    }
+  }
+}
+
+// How much of the way round the dark half's bands cover: all of it at the neck, then they part
+// to show what's inside. They close, and the gaps open again on the light half, until no dark
+// is left.
+function getCover(back) {
+  const shut = v.collar - .55;
+  if (back < shut) return 1 - .56 * smooth(JAW + .22, JAW + .75, back) * (1 - smooth(shut - .5, shut, back));
+  return 1 - smooth(shut, v.collar + .65, back);
+}
+
+// How brightly what's been swallowed lights the inside there
+function getInnerLight(back) {
+  const tail = LENGTH - v.ring; // how far back the tip of it is
+  return smooth(tail + .12, tail - .35, back) * mix(.45, 1, smooth(.01, .07, getGirth(v.ring + min(back, tail))));
+}
+
+function addBands(isFar) {
+  const STEPS = 250, SIDES = 9, last = v.collar + .65, middle = isFar ? PI : 0, edges = [];
+  const turn = 2 * PI / STRANDS;
+  const low = floor((middle - 3 - v.twist - WINDING * last) / turn), high = Math.ceil((middle + 3 - v.twist - WINDING * JAW) / turn);
+  for (let n = low; n <= high; n++) {
+    let old = null, row = 0;
+    for (let i = 0; i <= STEPS; i++) {
+      const back = mix(JAW, last, i / STEPS), cover = getCover(back), round = n * turn + v.twist + WINDING * back, half = cover * turn / 2;
+      const from = max(round - half, middle - PI / 2), to = min(round + half, middle + PI / 2);
+      if (to <= from) { old = null; continue; }
+      while (row < rows.length - 2 && rows[row + 1] < back) row++;
+      const along = row + max(back - rows[row], 0) / (rows[row + 1] - rows[row]);
+      const girth = getGirth(back), inner = getInnerLight(back), spot = getSpot(back), scaly = smooth(JAW + .12, JAW + .45, back), now = [];
+      for (let k = 0; k <= SIDES; k++) {
+        const a = mix(from, to, k / SIDES), glow = .02 + inner * mix(.16, .46, -cos(a));
+        now.push({
+          p: showOut(spot, sin(a) * girth * (isFar ? .96 : 1)), u: (a - v.twist) * ACROSS / PI, w: along,
+          c: isFar ? [.02 + .72 * glow, .015 + .30 * glow, .018 + .07 * glow, scaly] : getDarkSkin(spot, girth, a, scaly),
+        });
+      }
+      if (old) {
+        addStrip(old, now, isFar ? FAR_HIDE : HIDE);
+        // Either the snake's outline, or the band's own edge, which catches the light inside
+        const b = back > v.collar - .55 ? 0 : isFar ? .12 * inner : inner;
+        const edge = [.035 + .96 * b, .02 + .50 * b, .018 + .14 * b, smooth(0, .12, 1 - cover)];
+        edges.push([old[0].p, now[0].p, from <= middle - PI / 2 ? OUTLINE : edge], [old[SIDES].p, now[SIDES].p, to >= middle + PI / 2 ? OUTLINE : edge]);
+      }
+      old = now;
+    }
+  }
+  for (const [a, b, c] of edges) addLine(a, b, 2.4 * v.unit, c);
+}
+
+// The spines down the dark half's back
+function addCrest() {
+  const BENDS = 6, color = [.014, .012, .016, 1];
+  for (let i = 0; i < rows.length; i += 2) {
+    const back = rows[i], cover = getCover(back);
+    // They grow only where there's a band to grow from.
+    const round = (PI / 2 - v.twist - WINDING * back) * STRANDS / (2 * PI), off = abs(round - Math.round(round)) * 2;
+    const rooted = cover > .98 ? 1 : smooth(cover, cover - .25, off);
+    const size = smooth(.55, .95, back) * (1 - smooth(v.collar - .3, v.collar + .2, back)) * spineSizes[i] * rooted;
+    if (size <= .02) continue;
+    const sway = .012 * sin(cycle(v.time / 2.3) - back * 5), girth = getGirth(back), p = [];
+    for (let k = 0; k <= BENDS; k++) { // out, then curving back
+      const far = k / BENDS, along = (.02 + (.115 + sway) * far * far) * size;
+      p.push(showOut(getSpot(back + along), girth - .02 + (.02 + .072 * size) * far * (1.5 - .5 * far)));
+    }
+    let old = null;
+    for (let k = 0; k <= BENDS; k++) {
+      const a = p[max(k - 1, 0)], b = p[min(k + 1, BENDS)], dx = b[0] - a[0], dy = b[1] - a[1];
+      const half = (.028 * size * v.size * (1 - k / BENDS) + .6) / (hypot(dx, dy) + 1e-3);
+      const now = [[p[k][0] + dy * half, p[k][1] - dx * half], [p[k][0] - dy * half, p[k][1] + dx * half]];
+      if (old) addQuad(old[0], old[1], now[0], now[1], color, LINE);
+      old = now;
+    }
+  }
+}
+
+// Half of the mouth: side is 1 for the upper jaw, outside, or -1 for the lower.
+function addJaw(side) {
+  const STEPS = 28, SIDES = 6, upper = side > 0, length = upper ? .40 : .25, full = getGirth(v.ring), girth = getGirth(JAW);
+  const gape = (upper ? .06 + .20 * v.open : .10 + .34 * v.open) + 1.1 * full;
+  let old = null;
+  for (let i = 0; i <= STEPS; i++) {
+    const t = i / STEPS, ahead = t * length, back = JAW - ahead, spot = getSpot(back), now = [];
+    const hook = upper ? -.052 * t * t * t : 0; // the upper ends in a beak that hooks down, like the drawing's
+    const outer = girth * (1 - (upper ? .72 * pow(t, 2.1) : .80 * pow(t, 1.5))) + hook, inner = .45 * full * (1 - t) + (upper ? .030 : .012) * t + hook;
+    const lips = mix(inner, outer, 1 - pow(t, 7));
+    for (let k = 0; k <= SIDES; k++)
+      now.push({ p: showOut(spot, side * (mix(inner, lips, k / SIDES) + gape * ahead)), c: getDarkSkin(spot, getGirth(back), side * k / SIDES * 1.35, 1) });
+    if (old) {
+      addStrip(old, now, SOLID);
+      for (const k of [0, SIDES]) addLine(old[k].p, now[k].p, 2.2 * v.unit, [.03, .02, .018, 1]);
+    }
+    old = now;
+  }
+}
+
+// A crescent, as drawn, and a spark in it
+function addEye() {
+  const BLINK_EVERY = 6.5, BACK = .40, OUT = .058, RADIUS = .040, white = [1, .93, .74, 1], black = [.008, .006, .008, 1];
+  const lid = 1 - .95 * bell((v.time % BLINK_EVERY - 3) / .09);
+  const addDisc = (back, out, length, height, color) => {
+    const front = getSpot(back - length), rear = getSpot(back + length);
+    addQuad(showOut(front, out - height), showOut(rear, out - height), showOut(front, out + height), showOut(rear, out + height), color, DISC);
+  };
+  addDisc(BACK, OUT, RADIUS * 1.1, RADIUS * lid, white);
+  addDisc(BACK - .003, OUT + .013 * lid, RADIUS * .90, RADIUS * .80 * lid, black);
+  addDisc(BACK - .008, OUT + .010 * lid, RADIUS * .22, RADIUS * .22 * lid, white);
+}
+
+function addLampGlows(least, most, r, g, b) {
+  for (let i = 0; i < LAMPS * 3; i += 3) {
+    const p = lamps[i + 2];
+    addStamp(show(lamps[i], lamps[i + 1]), (least + most * p) * v.size, [r * p, g * p, b * p, 1], GLOW);
+  }
+}
+
+function draw(time) {
+  const w = canvas.width, h = canvas.height;
+  look(time, w, h);
+  layTrack();
+  placeLamps();
+
+  used = 0;
+  addWords();
+  for (let i = 0; i < LAMPS; i++) { // the dark half sheds dark
+    const spot = getSpot(mix(.1, v.collar, (i + .5) / LAMPS));
+    addStamp(show(spot.x, spot.y), .46 * v.size, [.01, .008, .015, mix(.11, .15, v.swallowed)], SHADE);
+  }
+  addLampGlows(.16, 1.6, .68, .36, .10);
+
+  // From the far side to the near: the dark half's far bands, the light half and what's
+  // swallowed of it, then the near bands
+  addCrest();
+  addBands(true);
+  for (const [first, last] of [[3.1, LENGTH], [v.collar - .5, 3.1]]) {
+    addBody(first, last);
+    addScales(first, last);
+  }
+  addBands(false);
+  addJaw(-1);
+  addJaw(1);
+  addEye();
+
+  // Its glare, and that of what's inside
+  addLampGlows(.08, 1.2, .55, .32, .11);
+  const EMBERS = 16;
+  for (let i = 0; i < EMBERS; i++) {
+    const back = mix(JAW + .35, v.collar - .7, (i + .5) / EMBERS), spot = getSpot(back), b = .11 * getInnerLight(back) * smooth(0, .3, 1 - getCover(back));
+    addStamp(show(spot.x, spot.y), .24 * v.size, [b, .42 * b, .08 * b, 1], GLOW);
+  }
+
+  gl.disable(gl.BLEND);
+  gl.useProgram(page.program);
+  gl.uniform2f(page.at('size'), w, h);
+  gl.uniform3f(page.at('view'), v.x, v.y, v.size);
+  gl.uniform3fv(page.at('lamps'), lamps);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.enable(gl.BLEND);
+  gl.useProgram(quads.program);
+  gl.uniform2f(quads.at('size'), w, h);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, data, 0, used);
+  gl.drawElements(gl.TRIANGLES, used / FLOATS / 4 * 6, gl.UNSIGNED_INT, 0);
+}
+
+// ---- Time. It stops while the tab is hidden.
+
+function fit() {
+  const scale = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(Math.round(canvas.clientWidth * scale), 1), h = Math.max(Math.round(canvas.clientHeight * scale), 1);
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  gl.viewport(0, 0, w, h);
+}
+
+let time = 0, before = null;
+const still = matchMedia('(prefers-reduced-motion: reduce)'); // then just show one moment
+function frame(now) {
+  if (before !== null) time += Math.min((now - before) / 1000, .1);
+  before = now;
+  fit();
+  draw(still.matches ? .5 : time);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+canvas.addEventListener('webglcontextlost', e => e.preventDefault());
+canvas.addEventListener('webglcontextrestored', () => { setUp(); });
+canvas.addEventListener('dblclick', () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else document.documentElement.requestFullscreen();
+});
+</script>
+</body>
+</html>

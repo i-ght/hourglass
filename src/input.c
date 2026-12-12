@@ -1,12 +1,13 @@
 #include "input.h"
 
 static const double GRACE_SECONDS = 0.5; // ignore input the windows' own appearance causes
-static const float MOVE_THRESHOLD = 8;   // ignore a jostled desk
 
 // Mouse events are window-relative; compare in desktop coordinates so that
 // crossing between monitors isn't a jump.
 static Loop on_motion(Mouse *const mouse, const SDL_MouseMotionEvent *const e,
                       const Screens *const screens, const double elapsed) {
+    static const float MOVE_THRESHOLD = 8; // ignore a jostled desk
+
     float x = e->x, y = e->y;
     for (int i = 0; i < screens->count; i++) {
         const Screen *const s = &screens->items[i];

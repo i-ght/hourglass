@@ -7,7 +7,6 @@
 #include <string.h>
 
 static const char *const DEFAULT_SAVER = "hello";
-static const long MAX_IDLE_SECONDS = 7 * 24 * 60 * 60;
 
 typedef enum { MODE_NOW, MODE_IDLE } Mode;
 
@@ -27,10 +26,16 @@ static int report(const Result result) {
     return 1;
 }
 
-static int play(const Saver *const saver) { return report(player_run(saver)); }
+static int play(const Saver *const saver) {
+    const int code = report(player_run(saver));
+    player_quit();
+    return code;
+}
 
 // 0 if invalid
 static int parse_seconds(const char *const text) {
+    static const long MAX_IDLE_SECONDS = 7 * 24 * 60 * 60;
+
     char *end = NULL;
     const long n = strtol(text, &end, 10);
     return end != text && !*end && n > 0 && n <= MAX_IDLE_SECONDS ? (int)n : 0;

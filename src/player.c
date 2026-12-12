@@ -2,8 +2,6 @@
 #include "input.h"
 #include "screens.h"
 
-static const double SETTLE_SECONDS = 0.25; // monitor changes come in bursts
-
 typedef enum { LAYOUT_SAME, LAYOUT_CHANGED } Layout;
 
 static double now(void) { return SDL_GetTicksNS() / 1e9; }
@@ -21,6 +19,8 @@ static Layout check_layout(const SDL_Event *const e) {
 }
 
 static void play(const Saver *const saver, Screens *const screens) {
+    static const double SETTLE_SECONDS = 0.25; // monitor changes come in bursts
+
     const double start = now();
     Mouse mouse = {.status = MOUSE_UNSEEN};
     double last = 0, changed = 0; // changed: when the monitors last did
@@ -66,8 +66,21 @@ Result player_run(const Saver *const saver) {
         play(saver, &screens);
     }
 
-    // No SDL_Quit or renderer teardown: SDL 3.4.2 segfaults destroying a second
-    // Vulkan renderer. Exiting frees it all anyway.
     screens_stop(&screens, saver);
     return result;
+}
+
+void player_quit(void) {
+    int count = 0, vulkan = 0;
+    SDL_Window **const windows = SDL_GetWindows(&count);
+    for (int i = 0; windows && i < count; i++) {
+        SDL_Renderer *const renderer = SDL_GetRenderer(windows[i]);
+        const char *const name = renderer ? SDL_GetRendererName(renderer) : NULL;
+        if (name && !SDL_strcmp(name, "vulkan")) vulkan++;
+    }
+    SDL_free(windows);
+
+    // SDL 3.4.2 segfaults destroying a second Vulkan renderer. Then leave it all to
+    // the system, which frees it when we exit.
+    if (vulkan < 2) SDL_Quit();
 }

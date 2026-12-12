@@ -1,4 +1,4 @@
-// The list of compiled-in savers. They add themselves via SAVER().
+// The list of compiled-in savers. They add themselves; see saver_register().
 #pragma once
 #include "hourglass.h"
 

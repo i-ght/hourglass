@@ -13,4 +13,12 @@ static void draw(void *const state, const Frame *const f) {
                         (f->h / scale - cell) / 2, msg);
 }
 
-SAVER(.name = "hello", .description = "Hello, world!", .draw = draw)
+__attribute__((constructor)) static void add_saver(void) {
+    static const Saver saver = {
+        .name = "hello",
+        .description = "Hello, world!",
+        .draw = draw,
+    };
+    static SaverNode node = {.saver = &saver};
+    saver_register(&node);
+}

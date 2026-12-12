@@ -1,0 +1,4 @@
+--memcheck:leak-check=full
+--keep-debuginfo=yes
+--num-callers=40
+--suppressions=valgrind.supp

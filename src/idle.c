@@ -60,17 +60,17 @@ static void on_resumed(void *const data, struct ext_idle_notification_v1 *const 
     reap(data);
 }
 
-static const struct wl_registry_listener registry_listener = {
-    .global = on_global,
-    .global_remove = on_global_remove,
-};
-static const struct ext_idle_notification_v1_listener idle_listener = {
-    .idled = on_idled,
-    .resumed = on_resumed,
-};
-
 Result idle_run(const int seconds, const Saver *const saver,
                 int (*const play)(const Saver *const saver)) {
+    static const struct wl_registry_listener registry_listener = {
+        .global = on_global,
+        .global_remove = on_global_remove,
+    };
+    static const struct ext_idle_notification_v1_listener idle_listener = {
+        .idled = on_idled,
+        .resumed = on_resumed,
+    };
+
     struct wl_display *const display = wl_display_connect(NULL);
     if (!display) {
         SDL_SetError("--idle needs a Wayland session");

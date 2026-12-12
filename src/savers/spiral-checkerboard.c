@@ -11,22 +11,15 @@
 // fold narrows to nothing as the jump nears 4x, and the two sides meet up.
 #include "hourglass.h"
 
-#define COLUMNS 96 // per quarter turn, the rest follows by symmetry; divisible by 4
-#define BOARDS 7   // board textures, with squares of 4, 8, ... 256 texels
-#define STARS 900
-#define PI 3.14159265358979323846f
+enum {
+    COLUMNS = 96, // per quarter turn, the rest follows by symmetry; divisible by 4
+    BOARDS = 7,   // board textures, with squares of 4, 8, ... 256 texels
+    STARS = 900,
+};
 
-static const double LOOP_SECONDS = 40;
+static const float PI = 3.14159265358979323846f;
 static const float LN4 = 1.38629436f;
-static const float QUARTER = PI / 2;
-static const float FIRST_V = -0.43f; // off the axes and the fold
-static const float INNER_RADIUS = 2; // pixels
-static const float SQUARE = 90;      // size at the start, in 1080ths of the screen
-static const float TURNS = 2;        // quarter turns gained per loop; even, or colors swap
-static const float ZOOMS = 2;        // powers of 4 zoomed per loop; whole number
-static const double STAR_TURN_SECONDS = 600;
-static const SDL_FColor LIGHT = {0.86f, 0.79f, 0.66f, 1};
-static const SDL_FColor NIGHT = {0.02f, 0.025f, 0.09f, 1};
+static const float QUARTER = 1.57079632679489661923f; // turn
 
 // Quads that share a texture
 typedef struct {
@@ -119,6 +112,8 @@ static float share(const float rank) {
 // size in pixels of rank 0 squares.
 static void add_patch(State *const s, const View *const view, const Point *const *const corners,
                       const float smallest) {
+    static const SDL_FColor LIGHT = {0.86f, 0.79f, 0.66f, 1};
+
     float lo = corners[0]->detail, hi = lo;
     for (int i = 1; i < 4; i++) {
         lo = SDL_min(lo, corners[i]->detail);
@@ -170,6 +165,8 @@ static void add_patch(State *const s, const View *const view, const Point *const
 }
 
 static Fold make_columns(Column *const columns, const float twist, const float c) {
+    static const float FIRST_V = -0.43f; // off the axes and the fold
+
     const float fold = SDL_max(SDL_powf(1 - twist, 0.8f), 1e-5f); // width, in quarters
     const float lo = 0.5f - fold / 2, hi = 0.5f + fold / 2;
 
@@ -205,6 +202,7 @@ static Fold make_columns(Column *const columns, const float twist, const float c
         .cos_v = -first->sin_v, .sin_v = first->cos_v, .x = -first->y, .y = first->x,
         .detail = first->detail,
     };
+
     return (Fold){.first = left, .last = left + inside, .width = to - from};
 }
 
@@ -212,6 +210,11 @@ static Fold make_columns(Column *const columns, const float twist, const float c
 static int get_stride(const float p) { return p > -1 ? 1 : p > -2.2f ? 2 : 4; }
 
 static void add_board(State *const s, const View *const view, const float outer, const float t) {
+    static const float INNER_RADIUS = 2; // pixels
+    static const float SQUARE = 90;      // size at the start, in 1080ths of the screen
+    static const float TURNS = 2;        // quarter turns gained per loop; even, or colors swap
+    static const float ZOOMS = 2;        // powers of 4 zoomed per loop; whole number
+
     const float twist = ramp(0.02f, 0.48f, t) * (1 - ramp(0.52f, 0.98f, t));
     const float c = twist * LN4 / QUARTER;
     // First the middle winds up; then the outside follows it round.
@@ -272,6 +275,8 @@ static void add_board(State *const s, const View *const view, const float outer,
 
 static void add_stars(State *const s, const View *const view, const float outer,
                       const double time) {
+    static const double STAR_TURN_SECONDS = 600;
+
     const float turn = (float)(SDL_fmod(time / STAR_TURN_SECONDS, 1) * 2 * PI);
     for (int i = 0; i < STARS; i++) {
         const Star *const star = &s->star[i];
@@ -293,6 +298,9 @@ static void add_stars(State *const s, const View *const view, const float outer,
 }
 
 static void draw(void *const state, const Frame *const f) {
+    static const double LOOP_SECONDS = 40;
+    static const SDL_FColor NIGHT = {0.02f, 0.025f, 0.09f, 1};
+
     State *const s = state;
     const View view = {f->w / 2.0f, f->h / 2.0f, SDL_min(f->w, f->h) / 1080.0f};
     const float outer = SDL_sqrtf(view.w * view.w + view.h * view.h);
@@ -396,6 +404,14 @@ static Result init(void **const state, const Frame *const f) {
     return RESULT_OK;
 }
 
-SAVER(.name = "spiral-checkerboard",
-      .description = "A starry checkerboard twists into Escher's Print Gallery and back",
-      .init = init, .draw = draw, .quit = quit)
+__attribute__((constructor)) static void add_saver(void) {
+    static const Saver saver = {
+        .name = "spiral-checkerboard",
+        .description = "A starry checkerboard twists into Escher's Print Gallery and back",
+        .init = init,
+        .draw = draw,
+        .quit = quit,
+    };
+    static SaverNode node = {.saver = &saver};
+    saver_register(&node);
+}

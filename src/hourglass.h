@@ -26,12 +26,11 @@ typedef struct SaverNode {
     const struct SaverNode *next; // set by the host
 } SaverNode;
 
+// Call once per saver, before main(), from its own file:
+//
+//     __attribute__((constructor)) static void add_saver(void) {
+//         static const Saver saver = {.name = "foo", .draw = draw};
+//         static SaverNode node = {.saver = &saver};
+//         saver_register(&node);
+//     }
 void saver_register(SaverNode *const node); // in registry.c
-
-// Put once in each saver file: SAVER(.name = "foo", .draw = draw, ...)
-#define SAVER(...)                                        \
-    static const Saver saver_ = {__VA_ARGS__};            \
-    static SaverNode node_ = {.saver = &saver_};          \
-    __attribute__((constructor)) static void reg_(void) { \
-        saver_register(&node_);                           \
-    }

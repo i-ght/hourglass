@@ -1,0 +1,40 @@
+# Known noise from libraries, not from Hourglass. .valgrindrc loads this.
+#
+# Every rule needs the library itself to have made the call, so problems in our own
+# code still show. Never add rules for invalid reads or writes (Addr, Value, Cond).
+
+{
+   NVIDIA: memory it never frees
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect,possible
+   fun:*alloc
+   obj:*nvidia*
+}
+{
+   NVIDIA: realloc to nothing
+   Memcheck:ReallocZero
+   fun:realloc
+   obj:*nvidia*
+}
+{
+   NVIDIA: allocating nothing
+   Memcheck:UnsafeZeroSize
+   fun:posix_memalign
+   obj:*nvidia*
+}
+{
+   NVIDIA: checks whether memory is readable by writing it to a pipe
+   Memcheck:Param
+   write(buf)
+   fun:write
+   obj:*libnvidia-egl-wayland.so*
+}
+{
+   D-Bus: never frees the reply to its greeting
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   fun:*alloc
+   ...
+   obj:*libdbus-1.so*
+   fun:dbus_bus_register
+}

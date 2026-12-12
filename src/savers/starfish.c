@@ -17,16 +17,13 @@
 // build up like contour lines. Distances are in pixels, angles in radians.
 #include "hourglass.h"
 
-#define PI 3.14159265358979323846
-#define COLORS 200
-#define MAX_CONTROLS 105 // 3 * 35, see new_fish()
-#define MAX_CURVE 64     // line segments per control point
-#define MAX_HUES 5
+enum {
+    COLORS = 200,
+    MAX_CONTROLS = 105, // 3 * 35, see new_fish()
+    MAX_CURVE = 64,     // line segments per control point
+};
 
-static const double STEP_SECONDS = 0.01;      // for bands
-static const double BLOB_STEP_SECONDS = 0.03; // for blobs
-static const double FISH_SECONDS = 30;
-static const double MAX_LAG_SECONDS = 0.1; // after a stall, don't race to catch up
+static const double PI = 3.14159265358979323846;
 
 typedef enum { STYLE_BANDS, STYLE_BLOB } Style; // a blob shows just its latest band
 typedef enum { MOTION_PULSE, MOTION_ZOOM } Motion; // zoom keeps inner points still
@@ -120,6 +117,8 @@ static void make_rainbow(State *const s) {
 
 // A smooth loop through 2 to 5 random colors
 static void make_loop(State *const s) {
+    enum { MAX_HUES = 5 };
+
     const int roll = pick(s, 20);
     const int n = roll <= 5 ? 2 : roll <= 15 ? 3 : roll <= 18 ? 4 : 5;
     Hsv c[MAX_HUES];
@@ -394,6 +393,11 @@ static Result resize(State *const s, const Frame *const f) {
 }
 
 static void draw(void *const state, const Frame *const f) {
+    static const double STEP_SECONDS = 0.01;      // for bands
+    static const double BLOB_STEP_SECONDS = 0.03; // for blobs
+    static const double FISH_SECONDS = 30;
+    static const double MAX_LAG_SECONDS = 0.1; // after a stall, don't race to catch up
+
     State *const s = state;
     if ((f->w != s->w || f->h != s->h) && resize(s, f) != RESULT_OK) return;
 
@@ -437,5 +441,14 @@ static Result init(void **const state, const Frame *const f) {
     return RESULT_OK;
 }
 
-SAVER(.name = "starfish", .description = "A throbbing star leaves bands of color (from XScreenSaver)",
-      .init = init, .draw = draw, .quit = quit)
+__attribute__((constructor)) static void add_saver(void) {
+    static const Saver saver = {
+        .name = "starfish",
+        .description = "A throbbing star leaves bands of color (from XScreenSaver)",
+        .init = init,
+        .draw = draw,
+        .quit = quit,
+    };
+    static SaverNode node = {.saver = &saver};
+    saver_register(&node);
+}
